@@ -1,0 +1,123 @@
+/** UTM attribution recorded with a submission (`meta.utm`). Only captured keys are present. */
+export interface SubmissionUtm {
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_term?: string;
+  utm_content?: string;
+}
+
+/** Reference to a file uploaded through `/f/:formId/presign`, as submitted and as stored. */
+export interface TryFormFileReference {
+  _type: "file";
+  /** Storage key from the presign response. */
+  key: string;
+  /** File name shown in TryForm. */
+  name: string;
+  /** Size in bytes. */
+  size: number;
+  /** MIME type. */
+  type: string;
+}
+
+/** Request details recorded with a submission. */
+export interface SubmissionMeta {
+  origin?: string | null;
+  referrer?: string | null;
+  user_agent?: string | null;
+  country?: string | null;
+  subject?: string | null;
+  reply_to?: string | null;
+  /** Present only when UTM parameters were captured. */
+  utm?: SubmissionUtm;
+  [key: string]: unknown;
+}
+
+/** Payload version of webhook envelopes sent by TryForm. */
+export type WebhookApiVersion = "2026-10-30" | (string & {});
+
+interface WebhookEnvelope<TType extends string, TData> {
+  /** Delivery id. Same as the `webhook-id` header and unchanged across retries. */
+  id: string;
+  type: TType;
+  /** ISO 8601 time the event was created. */
+  timestamp: string;
+  api_version: WebhookApiVersion;
+  data: TData;
+}
+
+/** A submitted answer: a scalar, a list of choices, a file reference, or several files. */
+export type WebhookFieldValue =
+  | string
+  | number
+  | boolean
+  | null
+  | string[]
+  | TryFormFileReference
+  | TryFormFileReference[]
+  | unknown;
+
+/** `data` of `submission.created` and `submission.spam`. */
+export interface SubmissionWebhookData {
+  submission_id: string;
+  form: { id: string; name: string };
+  /** Answers by Field Key, as submitted. Files appear as `TryFormFileReference` objects. */
+  fields: Record<string, WebhookFieldValue>;
+  /** Request details: origin, referrer, user agent, country, `subject`, `reply_to`, and `utm`. */
+  meta: SubmissionMeta;
+  spam: { score: number; reasons: unknown[] };
+  is_test: boolean;
+  /** ISO 8601. Sort by this: order isn't guaranteed across retries. */
+  created_at: string;
+  submission_url: string;
+}
+
+/**
+ * Envelopes over 512 KB are sent with `data` replaced by this marker. Fetch the submission
+ * through the REST API instead.
+ */
+export interface TruncatedWebhookData {
+  _tryform_truncated: true;
+  original_size_bytes: number;
+}
+
+/** `data` of `endpoint.test`. */
+export interface EndpointTestWebhookData {
+  test?: true;
+  message: string;
+  timestamp: string;
+}
+
+export type SubmissionCreatedEvent = WebhookEnvelope<
+  "submission.created",
+  SubmissionWebhookData | TruncatedWebhookData
+>;
+export type SubmissionSpamEvent = WebhookEnvelope<
+  "submission.spam",
+  SubmissionWebhookData | TruncatedWebhookData
+>;
+export type EndpointTestEvent = WebhookEnvelope<"endpoint.test", EndpointTestWebhookData>;
+
+/** Every event TryForm sends to webhook endpoints, discriminated by `type`. */
+export type TryFormWebhookEvent = SubmissionCreatedEvent | SubmissionSpamEvent | EndpointTestEvent;
+
+export type TryFormWebhookEventType = TryFormWebhookEvent["type"];
+
+/** Whether an event's `data` was replaced by the size marker. */
+export function isTruncatedWebhookData(data: unknown): data is TruncatedWebhookData {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    (data as { _tryform_truncated?: unknown })._tryform_truncated === true
+  );
+}
+
+/** Whether a submitted value is a TryForm file reference. */
+export function isFileReference(value: unknown): value is TryFormFileReference {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { _type?: unknown })._type === "file" &&
+    typeof (value as { key?: unknown }).key === "string"
+  );
+}
