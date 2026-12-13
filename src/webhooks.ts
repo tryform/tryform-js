@@ -19,7 +19,9 @@ export type WebhookHeaders =
 
 export interface VerifyWebhookOptions {
   /**
-   * The signing secret shown once when the endpoint was created (`whsec_…`).
+   * The signing secret shown once when the endpoint was created (`whsec_…`). For `ephemeral.*`
+   * callbacks, the ephemeral form's `callback_secret`: the one you passed to
+   * `ephemeralForms.create`, or the generated `whsec_…` value it returned.
    *
    * **Key derivation:** TryForm signs with the UTF-8 bytes of the secret text after the
    * `whsec_` prefix. The secret is **not** base64-decoded, unlike generic Standard Webhooks

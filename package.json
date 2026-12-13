@@ -1,7 +1,7 @@
 {
   "name": "tryform",
-  "version": "0.1.0",
-  "description": "Official TypeScript SDK for TryForm — forms, submissions, direct R2 uploads, webhook signature verification, and Zod schema sync.",
+  "version": "0.2.0",
+  "description": "Official TypeScript SDK for TryForm — forms, submissions, ephemeral forms for AI agents, direct R2 uploads, webhook signature verification, and Zod schema sync.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -23,6 +23,9 @@
     "webhooks",
     "standard-webhooks",
     "zod",
+    "ephemeral-forms",
+    "ai-agents",
+    "human-in-the-loop",
     "sdk",
     "cloudflare-workers"
   ],

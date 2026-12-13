@@ -11,7 +11,13 @@ assert.equal(pkg.dependencies, undefined, "tryform must have no runtime dependen
 
 const expected = {
   tryform: ["TryForm", "TryFormError", "TryFormValidationError", "TryFormWebhookSignatureError", "TryFormTimeoutError"],
-  "tryform/webhooks": ["verifyWebhook", "verifyWebhookRequest", "signWebhookPayload", "TryFormWebhookSignatureError"],
+  "tryform/webhooks": [
+    "verifyWebhook",
+    "verifyWebhookRequest",
+    "signWebhookPayload",
+    "TryFormWebhookSignatureError",
+    "isEphemeralWebhookEvent",
+  ],
   "tryform/zod": ["zodToTryFormSchema", "tfField", "zodFieldToTryFormField", "TryFormSchemaError"],
   "tryform/errors": ["TryFormError", "TryFormValidationError", "TryFormWebhookSignatureError", "TryFormTimeoutError"],
 };
@@ -33,6 +39,15 @@ assert.equal(webhooksEsm.TryFormWebhookSignatureError, errorsEsm.TryFormWebhookS
 const rootCjs = require("tryform");
 const errorsCjs = require("tryform/errors");
 assert.equal(rootCjs.TryFormError, errorsCjs.TryFormError, "CJS: one TryFormError class across entrypoints");
+
+// Every client exposes the ephemeral forms resource from both builds.
+for (const TryForm of [rootEsm.TryForm, require("tryform").TryForm]) {
+  const ephemeral = new TryForm({ apiKey: "tf_live_x", fetch: async () => new Response("{}") }).ephemeralForms;
+  for (const method of ["create", "get", "list", "cancel", "downloadFile"]) {
+    assert.equal(typeof ephemeral[method], "function", `ephemeralForms.${method}`);
+  }
+  assert.equal("delete" in ephemeral, false, "ephemeralForms has no delete()");
+}
 
 const err = new errorsEsm.TryFormValidationError({ fieldErrors: { email: "bad" } });
 assert.ok(err instanceof rootEsm.TryFormError && err instanceof Error);
