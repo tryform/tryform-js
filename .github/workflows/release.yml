@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A manual run checks everything and ends with `npm publish --dry-run`; only a `v*` tag publishes.
   workflow_dispatch:
 
 permissions:
@@ -24,11 +25,24 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-          cache: npm
+          # No dependency cache in the publishing job: a cache written by another workflow run
+          # must not be able to change what gets published.
 
       # Trusted Publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1
       - run: npm --version
+
+      - name: Check package.json repository matches this repo (required for provenance)
+        run: |
+          node -e '
+            const url = require("./package.json").repository?.url ?? "";
+            const normalised = url.replace(/^git\+/, "").replace(/\.git$/, "");
+            const expected = "https://github.com/" + process.env.GITHUB_REPOSITORY;
+            if (normalised !== expected) {
+              console.error(`package.json repository.url is ${url}; expected ${expected}.git`);
+              process.exit(1);
+            }
+          '
 
       - name: Check the tag matches package.json
         if: startsWith(github.ref, 'refs/tags/v')
@@ -48,4 +62,10 @@ jobs:
 
       # No NPM_TOKEN: npm exchanges the workflow's OIDC token for a short-lived publish token
       # once Trusted Publishing is linked to tryform/tryform-js + release.yml on npmjs.com.
-      - run: npm publish --provenance --access public
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npm publish --provenance --access public
+
+      - name: Publish (dry run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: npm publish --provenance --access public --dry-run
