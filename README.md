@@ -1,7 +1,8 @@
 # tryform
 
 The official TypeScript SDK for [TryForm](https://tryform.io): submit to forms, upload files straight to
-storage, verify webhook signatures, manage forms over the REST API, and generate form schemas from Zod.
+storage, send one-time ephemeral forms from AI agents and workflows, verify webhook signatures, manage forms
+over the REST API, and generate form schemas from Zod.
 
 - **Zero runtime dependencies.** Standard `fetch`, `AbortController` and Web Crypto only.
 - **Runs everywhere:** Node.js 18+, Cloudflare Workers, Deno, Bun, Next.js (App Router and Edge).
@@ -100,6 +101,7 @@ for (const delivery of failed.data) await tf.webhooks.replayDelivery(endpoint.id
 | `tf.submissions` | `list`, `get`, `delete`, `submit` |
 | `tf.uploads` | `presign`, `uploadFile` |
 | `tf.webhooks` | `list`, `get`, `create`, `update`, `delete`, `listDeliveries`, `replayDelivery` |
+| `tf.ephemeralForms` | `create`, `get`, `list`, `cancel`, `downloadFile` ([below](#ephemeral-forms)) |
 | `tf.workspace` | `get` |
 
 ### Configuration
@@ -128,6 +130,107 @@ sent twice. Every method also takes `{ signal, timeoutMs, headers }` as its last
 | `TryFormValidationError` | `422 validation_failed` with `fieldErrors` (extends `TryFormError`) |
 | `TryFormTimeoutError` | The request exceeded `timeoutMs` |
 | `TryFormWebhookSignatureError` | Webhook verification failed; `reason` says which check |
+
+## Ephemeral forms
+
+An ephemeral form is a one-time link for a single respondent: an AI agent or workflow asks a person for
+structured input (an approval, a missing detail, a document), gets typed answers back, and the link dies on
+completion, cancellation or expiry. Answers come back as typed JSON, plus a signed `ephemeral.*` webhook to
+your `callback_url`. See the [ephemeral forms guide](https://docs.tryform.io/developers/ephemeral-forms).
+
+> **Least privilege for agents:** give an AI agent its own API key with only the `ephemeral:write` (create,
+> cancel) and `ephemeral:read` (get, list, download files) scopes, not a full workspace key. Keys with
+> `forms:write` / `forms:read` are also accepted for backwards compatibility.
+
+```ts
+import { TryForm, TryFormError } from "tryform";
+
+const tf = new TryForm(process.env.TRYFORM_AGENT_KEY); // scopes: ephemeral:read, ephemeral:write
+
+const request = await tf.ephemeralForms.create(
+  {
+    title: "Approve invoice #4821",
+    requester_name: "Billing Agent",
+    locale: "en", // "en" | "ar" (Arabic, right-to-left) for the page chrome
+    fields: [
+      { name: "decision", type: "radio", options: ["approve|Approve", "reject|Reject"], required: true },
+      { name: "amount", type: "number", label: "Approved amount" },
+      { name: "receipt", type: "file", label: "Signed receipt" },
+    ],
+    prefill: { amount: 1249.5 },
+    context: { invoice_id: "inv_4821" }, // returned with the result, never shown to the respondent
+    expires_in_seconds: 86_400,
+    callback_url: "https://example.com/hooks/tryform",
+  },
+  { idempotencyKey: "invoice-4821-approval" }, // sent as Idempotency-Key
+);
+
+sendToApprover(request.url); // the one-time link, only returned by create
+const secret = request.callback_secret; // generated whsec_… for callback_url, returned once
+```
+
+Describe the form with exactly one of `fields` (one step), `steps` (`[{ title, fields }]`) or `schema` (a
+full `FormSchemaV2`, e.g. from `zodToTryFormSchema`). Set the lifetime with `expires_in_seconds` or
+`expires_at` and keep uploads for `file_retention_days`. Retrying `create` with the same `idempotencyKey`
+returns the original request (`replayed: true`) instead of creating another; the SDK itself never retries a
+`POST`.
+
+```ts
+const current = await tf.ephemeralForms.get(request.id);
+if (current.status === "completed") {
+  console.log(current.response); // { decision: "approve", amount: 1200 }: numbers, booleans, string arrays
+  for (const file of current.files) {
+    const res = await tf.ephemeralForms.downloadFile(current.id, file.file_key);
+    await saveFile(file.filename, await res.arrayBuffer()); // a standard Response; stream res.body if large
+  }
+}
+
+const pending = await tf.ephemeralForms.list({ status: "pending", limit: 20 }); // cursor-paginated
+
+try {
+  await tf.ephemeralForms.cancel(request.id); // the link stops working at once
+} catch (error) {
+  if (error instanceof TryFormError && error.code === "not_pending") {
+    // 409: already completed, expired or cancelled (error.details.status)
+  }
+}
+```
+
+Status is `pending` until the link is answered, cancelled or expires (`completed`, `cancelled`,
+`expired`, all terminal). Each file in `files` has `filename`, `content_type`, `size`, `field` and the
+`file_key` for `downloadFile`, which throws `404 not_found`, or `410 file_retention_expired` once the
+retention period has ended. Finished requests are cleaned up automatically, so there is no `delete`. Prefer
+the webhook to polling `get`.
+
+### Ephemeral webhooks
+
+TryForm POSTs `ephemeral.completed`, `ephemeral.expired` or `ephemeral.cancelled` to the request's
+`callback_url`, signed with its `callback_secret`, and the events narrow on `event.type`:
+
+```ts
+import { isTruncatedWebhookData, verifyWebhookRequest } from "tryform/webhooks";
+
+export async function POST(request: Request) {
+  const event = await verifyWebhookRequest(request, { secret: process.env.TRYFORM_CALLBACK_SECRET! });
+
+  switch (event.type) {
+    case "ephemeral.completed": {
+      if (isTruncatedWebhookData(event.data)) break; // > 512 KB: read it with tf.ephemeralForms.get
+      const { ephemeral_form_id, context, fields, files } = event.data;
+      await approveInvoice(context?.invoice_id, fields.decision, fields.amount);
+      for (const file of files) console.log(file.field, file.filename, file.file_key);
+      break;
+    }
+    case "ephemeral.expired":
+      console.log("No answer by", event.data.expired_at);
+      break;
+    case "ephemeral.cancelled":
+      console.log("Cancelled at", event.data.cancelled_at);
+      break;
+  }
+  return new Response(null, { status: 204 });
+}
+```
 
 ## Webhook verification
 
@@ -203,8 +306,9 @@ app.post("/webhooks/tryform", express.raw({ type: "application/json" }), async (
 
 `verifyWebhook` accepts a `string`, `Uint8Array`/`Buffer` or `ArrayBuffer` body and a `Headers` object or
 any plain header record (case-insensitive). It rejects timestamps more than `toleranceSeconds` (default
-300) from now. Events are typed as a union of `submission.created`, `submission.spam` and
-`endpoint.test`; deduplicate on `event.id`, which stays the same across retries.
+300) from now. Events are typed as a union of `submission.created`, `submission.spam`, `endpoint.test` and
+the [`ephemeral.*` callbacks](#ephemeral-webhooks); deduplicate on `event.id`, which stays the same across
+retries.
 
 ## Zod schemas
 
