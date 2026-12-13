@@ -134,10 +134,75 @@ export type SubmissionSpamEvent = WebhookEnvelope<
 >;
 export type EndpointTestEvent = WebhookEnvelope<"endpoint.test", EndpointTestWebhookData>;
 
-/** Every event TryForm sends to webhook endpoints, discriminated by `type`. */
-export type TryFormWebhookEvent = SubmissionCreatedEvent | SubmissionSpamEvent | EndpointTestEvent;
+// ---------------------------------------------------------------------------
+// Ephemeral forms (sent to the request's own `callback_url`, never to webhook endpoints)
+// ---------------------------------------------------------------------------
+
+/** Fields shared by the `data` of every `ephemeral.*` event. Timestamps are ISO-8601 UTC. */
+interface EphemeralWebhookDataBase<TStatus extends EphemeralFormStatus> {
+  ephemeral_form_id: string;
+  status: TStatus;
+  title: string;
+  requester_name: string | null;
+  /** The opaque `context` given on create, or `null`. */
+  context: Record<string, unknown> | null;
+  expires_at: string;
+  submitted_at: string | null;
+  expired_at: string | null;
+  cancelled_at: string | null;
+}
+
+/** `data` of `ephemeral.completed`. */
+export interface EphemeralCompletedWebhookData extends EphemeralWebhookDataBase<"completed"> {
+  submitted_at: string;
+  /** Typed answers by Field Key (numbers, booleans, string arrays). Unanswered optional fields are omitted. */
+  fields: Record<string, unknown>;
+  /** Uploaded files. Download them with `tf.ephemeralForms.downloadFile(ephemeral_form_id, file.file_key)`. */
+  files: EphemeralFile[];
+}
+
+/** `data` of `ephemeral.expired`. */
+export interface EphemeralExpiredWebhookData extends EphemeralWebhookDataBase<"expired"> {
+  expired_at: string;
+}
+
+/** `data` of `ephemeral.cancelled`. */
+export interface EphemeralCancelledWebhookData extends EphemeralWebhookDataBase<"cancelled"> {
+  cancelled_at: string;
+}
+
+/**
+ * Sent when the respondent submits. Very large envelopes (over 512 KB) carry the truncation
+ * marker instead: check `isTruncatedWebhookData(event.data)` and fetch the request with
+ * `tf.ephemeralForms.get` in that case.
+ */
+export type EphemeralCompletedEvent = WebhookEnvelope<
+  "ephemeral.completed",
+  EphemeralCompletedWebhookData | TruncatedWebhookData
+>;
+/** Sent once when the link expires unanswered. */
+export type EphemeralExpiredEvent = WebhookEnvelope<"ephemeral.expired", EphemeralExpiredWebhookData>;
+/** Sent when the request is cancelled with `POST /v1/ephemeral-forms/{id}/cancel`. */
+export type EphemeralCancelledEvent = WebhookEnvelope<"ephemeral.cancelled", EphemeralCancelledWebhookData>;
+
+/** Every `ephemeral.*` event, discriminated by `type`. */
+export type EphemeralWebhookEvent = EphemeralCompletedEvent | EphemeralExpiredEvent | EphemeralCancelledEvent;
+
+export type EphemeralWebhookEventType = EphemeralWebhookEvent["type"];
+
+/** Every event TryForm sends, discriminated by `type`. */
+export type TryFormWebhookEvent =
+  | SubmissionCreatedEvent
+  | SubmissionSpamEvent
+  | EndpointTestEvent
+  | EphemeralWebhookEvent;
 
 export type TryFormWebhookEventType = TryFormWebhookEvent["type"];
+
+/** Whether an event is one of the `ephemeral.*` callbacks. */
+export function isEphemeralWebhookEvent(event: TryFormWebhookEvent): event is EphemeralWebhookEvent {
+  return typeof event?.type === "string" && event.type.startsWith("ephemeral.");
+}
 
 /** Whether an event's `data` was replaced by the size marker. */
 export function isTruncatedWebhookData(data: unknown): data is TruncatedWebhookData {
