@@ -20,6 +20,42 @@ export interface TryFormFileReference {
   type: string;
 }
 
+/**
+ * Lifecycle of an ephemeral form: `pending` until the link is answered, cancelled or expires;
+ * the other three are terminal.
+ */
+export type EphemeralFormStatus = "pending" | "completed" | "expired" | "cancelled";
+
+/** Language of an ephemeral form's hosted page chrome: `en` (LTR) or `ar` (Arabic, RTL). */
+export type EphemeralFormLocale = "en" | "ar";
+
+/**
+ * A file uploaded to a completed ephemeral form, as listed in `files` of
+ * `GET /v1/ephemeral-forms/{id}` and of the `ephemeral.completed` webhook.
+ *
+ * Unlike `TryFormFileReference` (regular form submissions), the original file name is in
+ * `filename`; there is no `name` property.
+ */
+export interface EphemeralFile {
+  /** Field Key the file was uploaded to. */
+  field: string;
+  /** Storage object key, under `ephemeral/<workspace>/<id>/`. */
+  key: string;
+  /** The `fileKey` to pass to `tf.ephemeralForms.downloadFile(id, fileKey)`. */
+  file_key: string;
+  /** Original file name as uploaded, without any storage prefix. */
+  filename: string;
+  /** MIME type declared at upload, when known. */
+  content_type: string | null;
+  /** Bytes, as declared at upload. */
+  size: number | null;
+  /**
+   * Authenticated download path on the API origin (same API key), e.g.
+   * `/v1/ephemeral-forms/eph_…/files/…`. Prefer `tf.ephemeralForms.downloadFile`.
+   */
+  download_path: string;
+}
+
 /** Request details recorded with a submission. */
 export interface SubmissionMeta {
   origin?: string | null;

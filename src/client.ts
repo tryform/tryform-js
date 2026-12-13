@@ -1,11 +1,16 @@
 import { TryFormError, TryFormTimeoutError, TryFormValidationError } from "./errors";
 import type { FormSchemaInput, FormSchemaV2 } from "./schema-types";
 import type {
+  CreateEphemeralFormInput,
+  CreateEphemeralFormOptions,
   CreateFormInput,
   CreateWebhookInput,
+  EphemeralForm,
+  EphemeralFormCreated,
   Form,
   FormDeleted,
   FormStats,
+  ListEphemeralFormsParams,
   ListFormsParams,
   ListResponse,
   ListSubmissionsParams,
@@ -92,6 +97,7 @@ export class TryForm {
   readonly uploads: UploadsResource;
   readonly webhooks: WebhooksResource;
   readonly workspace: WorkspaceResource;
+  readonly ephemeralForms: EphemeralFormsResource;
 
   /** @internal */
   readonly _http: HttpClient;
@@ -104,6 +110,7 @@ export class TryForm {
     this.uploads = new UploadsResource(this._http);
     this.webhooks = new WebhooksResource(this._http);
     this.workspace = new WorkspaceResource(this._http);
+    this.ephemeralForms = new EphemeralFormsResource(this._http);
   }
 }
 
@@ -139,6 +146,41 @@ export class HttpClient {
   }
 
   async request<T>(req: InternalRequest): Promise<T> {
+    return (await this.requestWithResponse<T>(req)).data;
+  }
+
+  /** Like `request`, also returning the `Response` (body already read) for status and headers. */
+  async requestWithResponse<T>(req: InternalRequest): Promise<{ data: T; response: Response }> {
+    this.assertApiKey(req);
+    const url = buildUrl(req.base === "api" ? this.apiUrl : this.formUrl, req.path, req.query);
+    const headers = this.buildHeaders(req);
+    let body: string | undefined;
+    if (req.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(req.body);
+    }
+    const { response, text } = await this.withRetries(req, url, (timeoutMs) =>
+      this.send(url, { method: req.method, headers, body }, timeoutMs, req.options?.signal)
+    );
+    return { data: parseSuccess<T>(response, text), response };
+  }
+
+  /**
+   * A `GET` whose successful body is returned unread, as a streaming `Response` (file
+   * downloads). The timeout covers the wait for response headers only; the caller's `signal`
+   * still aborts the body stream. Error responses are read and thrown as `TryFormError`.
+   */
+  async requestStream(req: InternalRequest & { method: "GET" }): Promise<Response> {
+    this.assertApiKey(req);
+    const url = buildUrl(req.base === "api" ? this.apiUrl : this.formUrl, req.path, req.query);
+    const headers = this.buildHeaders(req, "*/*");
+    const { response } = await this.withRetries(req, url, (timeoutMs) =>
+      this.sendStream(url, { method: req.method, headers }, timeoutMs, req.options?.signal)
+    );
+    return response;
+  }
+
+  private assertApiKey(req: InternalRequest): void {
     if (req.base === "api" && !this.apiKey) {
       throw new TryFormError({
         status: 0,
@@ -147,20 +189,24 @@ export class HttpClient {
           "This method calls the TryForm REST API and needs an API key: new TryForm(\"tf_live_…\") or set TRYFORM_API_KEY.",
       });
     }
+  }
 
-    const url = buildUrl(req.base === "api" ? this.apiUrl : this.formUrl, req.path, req.query);
+  private buildHeaders(req: InternalRequest, accept = "application/json"): Record<string, string> {
     const headers: Record<string, string> = {
-      Accept: "application/json",
+      Accept: accept,
       ...this.headers,
       ...req.options?.headers,
     };
     if (req.base === "api") headers.Authorization = `Bearer ${this.apiKey}`;
-    let body: string | undefined;
-    if (req.body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(req.body);
-    }
+    return headers;
+  }
 
+  /** Runs `attemptOnce` with the client's retry policy (GET only) and maps failures to typed errors. */
+  private async withRetries(
+    req: InternalRequest,
+    url: string,
+    attemptOnce: (timeoutMs: number) => Promise<{ response: Response; text: string }>
+  ): Promise<{ response: Response; text: string }> {
     const retriable = req.method === "GET";
     const maxAttempts = retriable ? this.maxRetries + 1 : 1;
     const timeoutMs = req.options?.timeoutMs ?? this.timeoutMs;
@@ -170,7 +216,7 @@ export class HttpClient {
       let response: Response;
       let text: string;
       try {
-        ({ response, text } = await this.send(url, { method: req.method, headers, body }, timeoutMs, req.options?.signal));
+        ({ response, text } = await attemptOnce(timeoutMs));
       } catch (error) {
         if (isAbortFromCaller(error, req.options?.signal)) throw error;
         if (!isLast) {
@@ -186,7 +232,7 @@ export class HttpClient {
         });
       }
 
-      if (response.ok) return parseSuccess<T>(response, text);
+      if (response.ok) return { response, text };
 
       if (!isLast && (response.status === 429 || response.status >= 500)) {
         await sleep(this.backoff(attempt, response.headers.get("retry-after")), req.options?.signal);
@@ -225,6 +271,45 @@ export class HttpClient {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * One HTTP attempt. A successful response comes back with its body unread (`text` is empty):
+   * the timeout covers the wait for headers, and afterwards only the caller's `signal` can abort
+   * the body stream. An error response's body (a small JSON envelope) is read within the timeout.
+   */
+  async sendStream(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<{ response: Response; text: string }> {
+    if (signal?.aborted) throw signal.reason ?? abortError();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort(new TryFormTimeoutError(timeoutMs));
+          }, timeoutMs)
+        : undefined;
+    const onAbort = () => controller.abort(signal?.reason ?? abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const response = await this.fetch(url, { ...init, signal: controller.signal });
+      // Keep `onAbort` attached on success so the caller's signal still cancels the body.
+      if (response.ok) return { response, text: "" };
+      const text = await response.text();
+      signal?.removeEventListener("abort", onAbort);
+      return { response, text };
+    } catch (error) {
+      signal?.removeEventListener("abort", onAbort);
+      if (timedOut) throw new TryFormTimeoutError(timeoutMs);
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -544,6 +629,102 @@ class WebhooksResource {
       base: "api",
       method: "POST",
       path: `/webhooks/${seg(webhookId, "webhookId")}/deliveries/${seg(deliveryId, "deliveryId")}/replay`,
+      options,
+    });
+  }
+}
+
+class EphemeralFormsResource {
+  constructor(private readonly http: HttpClient) {}
+
+  /**
+   * `POST /v1/ephemeral-forms`: creates a one-time form link for a single respondent. Needs
+   * `ephemeral:write`. Share `url` with the respondent; it is only returned here.
+   *
+   * Pass `idempotencyKey` to make retries safe: the same key returns the original request
+   * (`replayed: true`) instead of creating another. Like every `POST`, the SDK never retries
+   * this call on its own.
+   *
+   * @throws {TryFormError} `422` (`invalid_schema`, `ttl_out_of_range`, …), `429 limit_reached`, …
+   */
+  async create(input: CreateEphemeralFormInput, options: CreateEphemeralFormOptions = {}): Promise<EphemeralFormCreated> {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new TypeError("ephemeralForms.create expects an input object");
+    }
+    if (typeof input.title !== "string" || !input.title.trim()) {
+      throw new TypeError("ephemeralForms.create requires a title");
+    }
+    const sources = (["fields", "steps", "schema"] as const).filter((key) => input[key] !== undefined);
+    if (sources.length !== 1) {
+      throw new TypeError("ephemeralForms.create needs exactly one of `fields`, `steps` or `schema`");
+    }
+    if (input.expires_in_seconds !== undefined && input.expires_at !== undefined) {
+      throw new TypeError("ephemeralForms.create accepts `expires_in_seconds` or `expires_at`, not both");
+    }
+
+    const { idempotencyKey, ...requestOptions } = options;
+    if (idempotencyKey !== undefined) {
+      if (typeof idempotencyKey !== "string" || !/^[\x20-\x7e]{1,128}$/.test(idempotencyKey)) {
+        throw new TypeError("idempotencyKey must be 1-128 printable ASCII characters");
+      }
+      requestOptions.headers = { ...requestOptions.headers, "Idempotency-Key": idempotencyKey };
+    }
+
+    const { data, response } = await this.http.requestWithResponse<Omit<EphemeralFormCreated, "replayed">>({
+      base: "api",
+      method: "POST",
+      path: "/ephemeral-forms",
+      body: input,
+      options: requestOptions,
+    });
+    const replayed =
+      response.status === 200 || response.headers.get("idempotent-replayed")?.toLowerCase() === "true";
+    return { ...data, replayed };
+  }
+
+  /**
+   * `GET /v1/ephemeral-forms/{id}`. Once `completed`, `response` holds the typed answers and
+   * `files` the uploads. `url` is always `null` here. Needs `ephemeral:read`.
+   */
+  async get(id: string, options?: RequestOptions): Promise<EphemeralForm> {
+    return this.http.request({ base: "api", method: "GET", path: `/ephemeral-forms/${seg(id, "id")}`, options });
+  }
+
+  /** `GET /v1/ephemeral-forms`, newest first. Needs `ephemeral:read`. */
+  async list(params?: ListEphemeralFormsParams, options?: RequestOptions): Promise<ListResponse<EphemeralForm>> {
+    return this.http.request({ base: "api", method: "GET", path: "/ephemeral-forms", query: { ...params }, options });
+  }
+
+  /**
+   * `POST /v1/ephemeral-forms/{id}/cancel`: the link stops working at once and the
+   * `ephemeral.cancelled` callback is sent. Needs `ephemeral:write`.
+   *
+   * @throws {TryFormError} `404 not_found`, or `409 not_pending` when the request is already
+   *   completed, expired or cancelled (`details.status` says which).
+   */
+  async cancel(id: string, options?: RequestOptions): Promise<EphemeralForm> {
+    return this.http.request({
+      base: "api",
+      method: "POST",
+      path: `/ephemeral-forms/${seg(id, "id")}/cancel`,
+      options,
+    });
+  }
+
+  /**
+   * `GET /v1/ephemeral-forms/{id}/files/{fileKey}`: streams an uploaded file. Pass a file's
+   * `file_key` from `files`. Returns the standard `Response` with the body unread: use
+   * `.arrayBuffer()`, `.blob()` or pipe `.body` onward. `timeoutMs` covers the wait for
+   * headers only. Needs `ephemeral:read`.
+   *
+   * @throws {TryFormError} `404 not_found`, or `410 file_retention_expired` once the file's
+   *   retention period ended.
+   */
+  async downloadFile(id: string, fileKey: string, options?: RequestOptions): Promise<Response> {
+    return this.http.requestStream({
+      base: "api",
+      method: "GET",
+      path: `/ephemeral-forms/${seg(id, "id")}/files/${seg(fileKey, "fileKey")}`,
       options,
     });
   }
